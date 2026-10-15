@@ -45,10 +45,15 @@ if APP_PASSWORD and not st.session_state.get("authenticated"):
     st.stop()
 
 # ── Load secrets ──────────────────────────────────────────────────────────────
-try:
-    os.environ["SERPAPI_KEY"] = st.secrets["SERPAPI_KEY"]
-except (KeyError, FileNotFoundError):
-    pass
+for _key in (
+    "SERPAPI_KEY",
+    "GSC_CLIENT_ID", "GSC_CLIENT_SECRET", "GSC_REFRESH_TOKEN",
+    "DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD",
+):
+    try:
+        os.environ[_key] = st.secrets[_key]
+    except (KeyError, FileNotFoundError):
+        pass
 
 from checker import check_single_url            # noqa: E402
 from counter_notice import generate_counter_notice  # noqa: E402
