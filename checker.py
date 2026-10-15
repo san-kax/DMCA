@@ -7,6 +7,10 @@ import requests
 SERPAPI_KEY = os.environ.get("SERPAPI_KEY", "")
 SERPAPI_URL = "https://serpapi.com/search"
 
+DATAFORSEO_LOGIN    = os.environ.get("DATAFORSEO_LOGIN", "")
+DATAFORSEO_PASSWORD = os.environ.get("DATAFORSEO_PASSWORD", "")
+DATAFORSEO_URL = "https://api.dataforseo.com/v3/serp/google/organic/live/advanced"
+
 GSC_CLIENT_ID     = os.environ.get("GSC_CLIENT_ID", "")
 GSC_CLIENT_SECRET = os.environ.get("GSC_CLIENT_SECRET", "")
 GSC_REFRESH_TOKEN = os.environ.get("GSC_REFRESH_TOKEN", "")
@@ -70,6 +74,16 @@ _DOMAIN_GEO_MAP = {
     "vedonlyonti.com":  ("fi", "Helsinki,Uusimaa,Finland"),
     "svenskacasino.se": ("se", "Stockholm,Stockholm,Sweden"),
     "freebets.com":     ("gb", "London,England,United Kingdom"),
+}
+
+# gl code -> (location_code, language_code) for DataForSEO
+_DATAFORSEO_GEO = {
+    "us": (2840, "en"), "gb": (2826, "en"), "ie": (2372, "en"),
+    "nz": (2554, "en"), "ca": (2124, "en"), "au": (2036, "en"),
+    "za": (2710, "en"), "in": (2356, "en"), "de": (2276, "de"),
+    "fr": (2250, "fr"), "es": (2724, "es"), "it": (2380, "it"),
+    "fi": (2246, "fi"), "se": (2752, "sv"), "no": (2578, "no"),
+    "dk": (2208, "da"),
 }
 
 
@@ -200,6 +214,76 @@ def _is_indexed(data: dict) -> bool:
     return bool(organic) and "empty" not in state.lower()
 
 
+# ── DataForSEO (primary indexing check) ───────────────────────────────────────
+
+def _dataforseo_query(url: str, gl: str = "us", retries: int = 2) -> dict:
+    """Query DataForSEO live advanced SERP API for a site: search. Returns the task dict."""
+    import time
+    location_code, language_code = _DATAFORSEO_GEO.get(gl, (2840, "en"))
+    payload = [{
+        "keyword":       f"site:{url}",
+        "location_code": location_code,
+        "language_code": language_code,
+        "device":        "desktop",
+    }]
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            resp = requests.post(
+                DATAFORSEO_URL,
+                json=payload,
+                auth=(DATAFORSEO_LOGIN, DATAFORSEO_PASSWORD),
+                timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            task = (data.get("tasks") or [{}])[0]
+            if task.get("status_code") == 20000:
+                return task
+            last_exc = Exception(task.get("status_message", "DataForSEO task error"))
+        except Exception as exc:
+            last_exc = exc
+        if attempt < retries - 1:
+            time.sleep(3)
+    raise last_exc
+
+
+def _dataforseo_is_indexed(task: dict, url: str) -> bool:
+    """Check whether the URL's domain appears as an organic result."""
+    domain  = _domain_of(url)
+    results = task.get("result") or [{}]
+    items   = results[0].get("items", []) if results else []
+    for item in items:
+        if item.get("type") == "organic":
+            item_domain = _domain_of(item.get("url", ""))
+            if item_domain == domain or item_domain.endswith("." + domain) or domain.endswith("." + item_domain):
+                return True
+    return False
+
+
+def _dataforseo_check_indexed(url: str) -> tuple:
+    """Check indexing via DataForSEO: geo-targeted, then US confirmation if not found.
+    Returns (indexed: bool, error: str or None). On API failure, defaults to indexed=True
+    (benefit of the doubt) rather than falsely flagging as not indexed."""
+    gl, _ = _geo_for_url(url)
+    try:
+        task = _dataforseo_query(url, gl=gl)
+        if _dataforseo_is_indexed(task, url):
+            return True, None
+    except Exception as exc:
+        return True, f"DataForSEO error (geo): {exc}"
+
+    if gl != "us":
+        try:
+            task2 = _dataforseo_query(url, gl="us")
+            if _dataforseo_is_indexed(task2, url):
+                return True, None
+        except Exception as exc:
+            return True, f"DataForSEO error (us): {exc}"
+
+    return False, None
+
+
 def _notice_type_from_content(content: str) -> str:
     c = content.lower()
     if "digital millennium copyright act" in c or "dmca" in c:
@@ -245,47 +329,21 @@ def _extract_notices(dmca_block: dict, dmca_block2: dict, url: str) -> list:
 
 # ── Main check ────────────────────────────────────────────────────────────────
 
-def _serpapi_single(url: str, gl: str = None, location: str = None) -> tuple:
-    """Run one SerpAPI check. Returns (indexed, timed_out, data)."""
+def _check_dmca_notices(url: str) -> list:
+    """Look for DMCA removal notices via SerpAPI. Only called for URLs already
+    confirmed not-indexed by DataForSEO, so SerpAPI's own reliability issues
+    no longer affect the primary indexing verdict."""
     try:
-        data = _serpapi_query(url, gl=gl, location=location)
-        return _is_indexed(data), False, data
+        gl, location = _geo_for_url(url)
+        data  = _serpapi_query(url, gl=gl, location=location, retries=1)
+        data2 = _serpapi_query(url, gl=None, retries=1)
+        dmca_block  = data.get("dmca_messages", {})
+        dmca_block2 = data2.get("dmca_messages", {})
+        if dmca_block.get("messages"):
+            return _extract_notices(dmca_block, dmca_block2, url)
     except Exception as exc:
-        timed_out = "timed out" in str(exc).lower() or "read timeout" in str(exc).lower()
-        return False, timed_out, {}
-
-
-def _serpapi_triple_check(url: str) -> tuple:
-    """Run 3 SerpAPI checks: geo-targeted, US, and global (no gl).
-    If ALL 3 time out we cannot determine status — treat as indexed (benefit of the doubt).
-    Returns (indexed: bool, timed_out: bool, data, data2, data3)."""
-    gl, location = _geo_for_url(url)
-    indexed1, to1, data  = _serpapi_single(url, gl=gl, location=location)
-    indexed2, to2, data2 = _serpapi_single(url, gl="us")
-    indexed3, to3, data3 = _serpapi_single(url, gl=None)
-
-    all_timed_out = to1 and to2 and to3
-    indexed = indexed1 or indexed2 or indexed3 or all_timed_out
-    return indexed, all_timed_out, data, data2, data3
-
-
-def _check_via_serpapi(url: str) -> dict:
-    """Check indexing and DMCA notices using 3 SerpAPI checks."""
-    indexed = False
-    indexed_error = None
-    notices = []
-    try:
-        indexed, all_timed_out, data, data2, data3 = _serpapi_triple_check(url)
-        if all_timed_out:
-            indexed_error = "SerpAPI timeout — assumed indexed"
-        elif not indexed:
-            dmca_block  = data.get("dmca_messages", {})
-            dmca_block2 = data2.get("dmca_messages", {})
-            if dmca_block.get("messages"):
-                notices = _extract_notices(dmca_block, dmca_block2, url)
-    except Exception as exc:
-        indexed_error = str(exc)
-    return {"url": url, "indexed": indexed, "indexed_error": indexed_error, "notices": notices}
+        print(f"  DMCA lookup error for {url}: {exc}")
+    return []
 
 
 def check_single_url(url: str) -> dict:
@@ -299,25 +357,22 @@ def check_single_url(url: str) -> dict:
                 result  = _gsc_inspect(url)
                 indexed = _gsc_is_indexed(result)
             except Exception as gsc_err:
-                # GSC call failed — fall back to SerpAPI entirely
-                print(f"  GSC error for {url}: {gsc_err} — falling back to SerpAPI")
-                return _check_via_serpapi(url)
+                # GSC call failed — fall back to DataForSEO entirely
+                print(f"  GSC error for {url}: {gsc_err} — falling back to DataForSEO")
+                indexed, indexed_error = _dataforseo_check_indexed(url)
+                if not indexed:
+                    notices = _check_dmca_notices(url)
+                return {"url": url, "indexed": indexed, "indexed_error": indexed_error, "notices": notices}
 
             if not indexed:
-                # GSC says not indexed. Confirm with all 3 SerpAPI checks before accepting.
-                indexed, all_timed_out, data, data2, data3 = _serpapi_triple_check(url)
-                if all_timed_out:
-                    # Can't confirm — treat as indexed (benefit of the doubt)
-                    indexed = True
-                    indexed_error = "SerpAPI timeout — assumed indexed"
-                elif not indexed:
-                    # All agree not indexed — look for DMCA notices
-                    dmca_block  = data.get("dmca_messages", {})
-                    dmca_block2 = data2.get("dmca_messages", {})
-                    if dmca_block.get("messages"):
-                        notices = _extract_notices(dmca_block, dmca_block2, url)
+                # GSC says not indexed — confirm with DataForSEO before accepting
+                indexed, indexed_error = _dataforseo_check_indexed(url)
+                if not indexed:
+                    notices = _check_dmca_notices(url)
         else:
-            return _check_via_serpapi(url)
+            indexed, indexed_error = _dataforseo_check_indexed(url)
+            if not indexed:
+                notices = _check_dmca_notices(url)
 
     except Exception as exc:
         indexed_error = str(exc)
