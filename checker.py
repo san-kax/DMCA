@@ -357,18 +357,24 @@ def check_single_url(url: str) -> dict:
                 result  = _gsc_inspect(url)
                 indexed = _gsc_is_indexed(result)
             except Exception as gsc_err:
-                # GSC call failed — fall back to DataForSEO entirely
-                print(f"  GSC error for {url}: {gsc_err} — falling back to DataForSEO")
-                indexed, indexed_error = _dataforseo_check_indexed(url)
-                if not indexed:
-                    notices = _check_dmca_notices(url)
-                return {"url": url, "indexed": indexed, "indexed_error": indexed_error, "notices": notices}
+                # GSC call itself failed (auth/rate-limit/network) — we have no
+                # reliable way to verify right now (site: scraping is also
+                # unreliable due to an ongoing Google-side change), so give
+                # the benefit of the doubt rather than risk a false alarm.
+                print(f"  GSC error for {url}: {gsc_err}")
+                return {
+                    "url": url, "indexed": True,
+                    "indexed_error": f"GSC error — assumed indexed: {gsc_err}",
+                    "notices": [],
+                }
 
+            # GSC URL Inspection is a direct, authoritative Google API (not a
+            # scraped site: search), so its verdict is trusted as-is — no
+            # scraping-based "confirmation" step, since that scraping is
+            # currently unreliable (Google is suppressing site: operator
+            # results across both SerpAPI and DataForSEO).
             if not indexed:
-                # GSC says not indexed — confirm with DataForSEO before accepting
-                indexed, indexed_error = _dataforseo_check_indexed(url)
-                if not indexed:
-                    notices = _check_dmca_notices(url)
+                notices = _check_dmca_notices(url)
         else:
             indexed, indexed_error = _dataforseo_check_indexed(url)
             if not indexed:
