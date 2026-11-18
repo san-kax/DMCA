@@ -176,9 +176,12 @@ def _gsc_is_indexed(result: dict) -> bool:
               .get("indexStatusResult", {})
               .get("verdict", "")
     )
-    # PASS = indexed. NEUTRAL = crawled but no indexing issues (treat as indexed).
-    # Only FAIL means Google has explicitly excluded the page.
-    return verdict in ("PASS", "NEUTRAL")
+    # Only an explicit FAIL means Google has excluded the page from the index.
+    # Any other value — PASS, NEUTRAL, VERDICT_UNSPECIFIED (Google could not
+    # determine status, often under quota/rate pressure), or unexpected/empty
+    # values — is treated as indexed (benefit of the doubt), since only FAIL
+    # is an unambiguous "not indexed" signal.
+    return verdict != "FAIL"
 
 
 # ── SerpAPI ───────────────────────────────────────────────────────────────────
@@ -356,6 +359,13 @@ def check_single_url(url: str) -> dict:
             try:
                 result  = _gsc_inspect(url)
                 indexed = _gsc_is_indexed(result)
+                verdict = (
+                    result.get("inspectionResult", {})
+                          .get("indexStatusResult", {})
+                          .get("verdict", "")
+                )
+                if verdict == "FAIL":
+                    print(f"  GSC verdict FAIL for {url}")
             except Exception as gsc_err:
                 # GSC call itself failed (auth/rate-limit/network) — we have no
                 # reliable way to verify right now (site: scraping is also
