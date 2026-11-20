@@ -90,7 +90,12 @@ _DATAFORSEO_GEO = {
 def _domain_of(url: str) -> str:
     """Return the hostname without www. prefix."""
     host = url.lower().split("//")[-1].split("/")[0].split("?")[0]
-    host = host.lstrip("www.")
+    # NOTE: str.lstrip() strips a set of characters, not a literal prefix —
+    # using it here caused domains starting with "w" after "www." (e.g.
+    # whichbingo.co.uk) to be over-stripped (-> "hichbingo.co.uk"), silently
+    # breaking GSC/DataForSEO domain matching for that site.
+    if host.startswith("www."):
+        host = host[4:]
     return host
 
 
