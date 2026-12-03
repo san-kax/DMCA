@@ -337,6 +337,50 @@ def _extract_notices(dmca_block: dict, dmca_block2: dict, url: str) -> list:
 
 # ── Main check ────────────────────────────────────────────────────────────────
 
+def _check_zero_result_dmca(data: dict, url: str) -> list:
+    """When SerpAPI's site: search returns zero organic results, it does NOT
+    parse the "Notices about Filtered Results" DMCA block into dmca_messages
+    at all (confirmed: the JSON has no such key, just a generic
+    "Google hasn't returned any results" error) — even though Google's own
+    page clearly shows the removal notice with a Lumen Database link.
+    Fetch the raw HTML SerpAPI stored for this search and look for that
+    link directly as a fallback."""
+    raw_html_url = data.get("search_metadata", {}).get("raw_html_file")
+    if not raw_html_url or not SERPAPI_KEY:
+        return []
+    try:
+        sep = "&" if "?" in raw_html_url else "?"
+        resp = requests.get(f"{raw_html_url}{sep}api_key={SERPAPI_KEY}", timeout=30)
+        resp.raise_for_status()
+        html = resp.text
+    except Exception as exc:
+        print(f"  Raw HTML fetch error for {url}: {exc}")
+        return []
+
+    if "lumendatabase.org/notices/" not in html.lower():
+        return []
+
+    m = re.search(r'lumendatabase\.org/notices/(\d+)', html)
+    lumen_id  = int(m.group(1)) if m else None
+    lumen_url = f"https://lumendatabase.org/notices/{lumen_id}" if lumen_id else None
+
+    content = ""
+    cm = re.search(r'(In response to [^<]{0,400})', html)
+    if cm:
+        content = cm.group(1).strip()
+
+    return [{
+        "id":             lumen_id,
+        "lumen_url":      lumen_url,
+        "content":        content or "DMCA removal notice (zero search results)",
+        "recipient_name": "Google LLC",
+        "affected_url":   url,
+        "source":         "serpapi_raw_html",
+        "geo_confirmed":  True,
+        "notice_type":    _notice_type_from_content(content or "dmca"),
+    }]
+
+
 def _check_dmca_notices(url: str) -> list:
     """Look for DMCA removal notices via SerpAPI. Only called for URLs already
     confirmed not-indexed by DataForSEO, so SerpAPI's own reliability issues
@@ -349,6 +393,13 @@ def _check_dmca_notices(url: str) -> list:
         dmca_block2 = data2.get("dmca_messages", {})
         if dmca_block.get("messages"):
             return _extract_notices(dmca_block, dmca_block2, url)
+
+        if not _is_indexed(data):
+            notices = _check_zero_result_dmca(data, url)
+            if notices:
+                return notices
+            if not _is_indexed(data2):
+                return _check_zero_result_dmca(data2, url)
     except Exception as exc:
         print(f"  DMCA lookup error for {url}: {exc}")
     return []
