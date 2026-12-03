@@ -358,6 +358,7 @@ def check_single_url(url: str) -> dict:
     indexed = False
     indexed_error = None
     notices = []
+    gsc_error = None
 
     try:
         if _use_gsc(url) and GSC_CLIENT_ID and GSC_REFRESH_TOKEN:
@@ -377,23 +378,20 @@ def check_single_url(url: str) -> dict:
                 # unreliable due to an ongoing Google-side change), so give
                 # the benefit of the doubt rather than risk a false alarm.
                 print(f"  GSC error for {url}: {gsc_err}")
-                return {
-                    "url": url, "indexed": True,
-                    "indexed_error": f"GSC error — assumed indexed: {gsc_err}",
-                    "notices": [],
-                }
-
-            # GSC URL Inspection is a direct, authoritative Google API (not a
-            # scraped site: search), so its verdict is trusted as-is — no
-            # scraping-based "confirmation" step, since that scraping is
-            # currently unreliable (Google is suppressing site: operator
-            # results across both SerpAPI and DataForSEO).
-            if not indexed:
-                notices = _check_dmca_notices(url)
+                indexed = True
+                gsc_error = f"GSC error — assumed indexed: {gsc_err}"
         else:
             indexed, indexed_error = _dataforseo_check_indexed(url)
-            if not indexed:
-                notices = _check_dmca_notices(url)
+
+        # DMCA takedowns are processed at the search-results layer by
+        # Google's legal/policy team — a separate system from GSC's crawl
+        # eligibility or DataForSEO's indexing check. A page can be fully
+        # "indexed" per GSC while still being excluded from actual search
+        # results under an active DMCA notice. So this always runs,
+        # regardless of the indexed verdict above, instead of only running
+        # for URLs already flagged as not-indexed.
+        notices = _check_dmca_notices(url)
+        indexed_error = indexed_error or gsc_error
 
     except Exception as exc:
         indexed_error = str(exc)
