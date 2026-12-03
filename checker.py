@@ -381,27 +381,37 @@ def _check_zero_result_dmca(data: dict, url: str) -> list:
     }]
 
 
-def _check_dmca_notices(url: str) -> list:
-    """Look for DMCA removal notices via SerpAPI. Only called for URLs already
-    confirmed not-indexed by DataForSEO, so SerpAPI's own reliability issues
-    no longer affect the primary indexing verdict."""
-    try:
-        gl, location = _geo_for_url(url)
-        data  = _serpapi_query(url, gl=gl, location=location, retries=1)
-        data2 = _serpapi_query(url, gl=None, retries=1)
-        dmca_block  = data.get("dmca_messages", {})
-        dmca_block2 = data2.get("dmca_messages", {})
-        if dmca_block.get("messages"):
-            return _extract_notices(dmca_block, dmca_block2, url)
+def _check_dmca_notices(url: str, attempts: int = 3) -> list:
+    """Look for DMCA removal notices via SerpAPI.
 
-        if not _is_indexed(data):
-            notices = _check_zero_result_dmca(data, url)
-            if notices:
-                return notices
+    A DMCA removal can be geo/datacenter-specific, so the same URL may show
+    as "removed" on one SerpAPI request and "present" on the next, depending
+    on which Google edge answered it. A single snapshot can miss an active
+    notice, so this retries a few times — if the notice is real, at least
+    one attempt should catch the "zero results" state."""
+    import time
+    for attempt in range(attempts):
+        try:
+            gl, location = _geo_for_url(url)
+            data  = _serpapi_query(url, gl=gl, location=location, retries=1)
+            data2 = _serpapi_query(url, gl=None, retries=1)
+            dmca_block  = data.get("dmca_messages", {})
+            dmca_block2 = data2.get("dmca_messages", {})
+            if dmca_block.get("messages"):
+                return _extract_notices(dmca_block, dmca_block2, url)
+
+            if not _is_indexed(data):
+                notices = _check_zero_result_dmca(data, url)
+                if notices:
+                    return notices
             if not _is_indexed(data2):
-                return _check_zero_result_dmca(data2, url)
-    except Exception as exc:
-        print(f"  DMCA lookup error for {url}: {exc}")
+                notices = _check_zero_result_dmca(data2, url)
+                if notices:
+                    return notices
+        except Exception as exc:
+            print(f"  DMCA lookup error for {url} (attempt {attempt + 1}): {exc}")
+        if attempt < attempts - 1:
+            time.sleep(4)
     return []
 
 
